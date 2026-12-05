@@ -1,0 +1,160 @@
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run (empty runs the full suite)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build-test (go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # go.mod declares `go 1.24.0`; golang.org/x/net is tested by the Go
+        # project's builders against the two supported Go releases (1.24, 1.25
+        # at the v0.45.0 release date).
+        go: ["1.24.x", "1.25.x"]
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Package module zip
+        if: matrix.go == '1.24.x'
+        run: |
+          set -euo pipefail
+          # Pack a copy of the tree without this CI workflow (it is not part of
+          # the published module), using Go's own module-zip implementation.
+          MODSRC="$RUNNER_TEMP/modsrc"
+          HELPER="$RUNNER_TEMP/zipper"
+          mkdir -p "$MODSRC" "$HELPER" dist
+          cp -a . "$MODSRC/"
+          rm -rf "$MODSRC/.git" "$MODSRC/dist" "$MODSRC/.github/workflows/seal-build.yml"
+          find "$MODSRC/.github" -depth -type d -empty -delete
+          cat > "$HELPER/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          OUT="$PWD/dist/v0.45.0.zip"
+          (cd "$HELPER" && go mod init example.com/zipper && go get golang.org/x/mod@v0.28.0 && go run . golang.org/x/net v0.45.0 "$MODSRC" "$OUT")
+          unzip -l "$OUT" | tail -n 3
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        run: |
+          set -o pipefail
+          FILTER="${{ inputs.test-filter }}"
+          if [ -n "$FILTER" ]; then
+            go test -json -run "^($(echo "$FILTER" | tr ' ' '|'))$" ./... > "$RUNNER_TEMP/test.json" && rc=0 || rc=$?
+          else
+            go test -json ./... > "$RUNNER_TEMP/test.json" && rc=0 || rc=$?
+          fi
+          python3 - "$RUNNER_TEMP/test.json" "$FILTER" <<'PY'
+          import json, sys, collections
+          path, flt = sys.argv[1], sys.argv[2]
+          out = collections.defaultdict(list)
+          res = {}
+          pkgres = {}
+          nontest = []
+          for line in open(path, encoding="utf-8", errors="replace"):
+              line = line.strip()
+              if not line.startswith("{"):
+                  nontest.append(line)
+                  continue
+              e = json.loads(line)
+              pkg, t, a = e.get("Package", ""), e.get("Test"), e.get("Action")
+              if t:
+                  key = (pkg, t)
+                  if a == "output":
+                      out[key].append(e.get("Output", ""))
+                  elif a in ("pass", "fail", "skip"):
+                      res[key] = a
+              elif a in ("pass", "fail", "skip"):
+                  pkgres[pkg] = a
+              elif a == "output" and not t:
+                  o = e.get("Output", "")
+                  if o.startswith(("FAIL", "panic", "#")) or "build failed" in o:
+                      nontest.append(pkg + ": " + o.rstrip())
+          for l in nontest:
+              if l:
+                  print(l)
+          # Print full output of failed tests.
+          for key, a in sorted(res.items()):
+              if a == "fail":
+                  print("=== FAILED %s %s" % key)
+                  sys.stdout.write("".join(out[key]))
+          print("\n=== Per-package results")
+          for pkg, a in sorted(pkgres.items()):
+              print("%-4s %s" % (a.upper(), pkg))
+          if flt:
+              ran = {t.split("/")[0] for (_, t) in res}
+              missing = [n for n in flt.split() if n not in ran]
+              if missing:
+                  print("ERROR: selected tests did not run: " + " ".join(missing))
+                  sys.exit(1)
+          top = {k: v for k, v in res.items() if "/" not in k[1]}
+          c = collections.Counter(top.values())
+          call = collections.Counter(res.values())
+          reasons = collections.defaultdict(list)
+          for key, a in top.items():
+              if a != "skip":
+                  continue
+              lines = [l.strip() for l in out[key]
+                       if l.strip() and not l.lstrip().startswith(("=== ", "--- "))]
+              r = lines[-1] if lines else "(no reason printed)"
+              if ": " in r and r.split(": ", 1)[0].endswith(tuple("0123456789")):
+                  r = r.split(": ", 1)[1]
+              reasons[r[:160]].append("%s.%s" % (key[0].replace("golang.org/x/net/", ""), key[1]))
+          print("\n=== Skipped tests (%d), grouped by reason" % c["skip"])
+          for r, names in sorted(reasons.items(), key=lambda x: -len(x[1])):
+              print("SKIP [%s] (%d): %s" % (r, len(names), ", ".join(sorted(names))))
+          print("\n=== Test summary: top-level tests: %d passed, %d failed, %d skipped; including subtests: %d passed, %d failed, %d skipped; packages: %d ok, %d failed"
+                % (c["pass"], c["fail"], c["skip"], call["pass"], call["fail"], call["skip"],
+                   sum(1 for v in pkgres.values() if v != "fail"), sum(1 for v in pkgres.values() if v == "fail")))
+          PY
+          exit $rc
+
+      - name: Upload module zip
+        if: matrix.go == '1.24.x'
+        uses: actions/upload-artifact@v4
+        with:
+          name: golang.org-x-net-v0.45.0
+          path: dist/v0.45.0.zip
+          if-no-files-found: error
